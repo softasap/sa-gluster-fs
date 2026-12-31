@@ -1,2 +1,20 @@
 ---
 # tasks file for sa-gluster-fs
+# Flow: install the gluster server (the legacy payload, upgraded to current
+# per-platform packaging) -> optional cluster formation (peer mesh, brick
+# dirs, volume create/start - single-node deployments are a cluster of one)
+# -> optional fuse mount wiring (skipped under the docker_test convention:
+# fuse mounts are not viable in containers).
+
+- name: Install glusterfs server packages
+  ansible.builtin.include_tasks: tasks_gluster_fs.yml
+
+- name: Form the gluster cluster (peers + volumes)
+  ansible.builtin.include_tasks: tasks_gluster_fs_cluster.yml
+  when: glusterfs_cluster_nodes | length > 0
+
+- name: Wire volume mounts
+  ansible.builtin.include_tasks: tasks_gluster_fs_mounts.yml
+  when:
+    - glusterfs_mounts | length > 0
+    - docker_test is not defined

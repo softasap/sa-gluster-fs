@@ -1,0 +1,64 @@
+# Docker scenario (CI): safe systemd-in-container recipe. Gluster in
+# containers: glusterd, peer probing and volume create/start work at CLI
+# level; FUSE MOUNTS do not (no fuse device/module in the container) - the
+# mount + cross-node read/write proof lives on the libvirt default scenario.
+# This scenario therefore converges to the maximal feasible: a real
+# 2-container CLI-level cluster (ubuntu2404) + a single-node container
+# (ubuntu2604, resolute universe carries glusterfs-server 11.2).
+dependency:
+  name: galaxy
+driver:
+  name: docker
+platforms:
+  - name: gluster2404a
+    image: "geerlingguy/docker-ubuntu2404-ansible:latest"
+    # Safe systemd-in-container recipe (cgroup v2) — see AGENTS.md, "Docker
+    # scenario: host isolation (root cause of host reboots)". NEVER bind
+    # /sys/fs/cgroup from the host and NEVER use cgroupns_mode: host: the
+    # bind exposes the host's live cgroup tree writable and containerized
+    # systemd can then kill host services (observed: host reboots). The
+    # wrapper mounts a FRESH cgroup2 inside the private cgroup namespace,
+    # rooted at this container's own scope — writes stay confined there.
+    command: ${MOLECULE_DOCKER_COMMAND:-/bin/sh -c 'mount -t cgroup2 cgroup /sys/fs/cgroup && exec /sbin/init'}
+    command_handling: correct
+    cgroupns_mode: private
+    privileged: true
+    pre_build_image: true
+    groups:
+      - glusterfs_cluster
+  - name: gluster2404b
+    image: "geerlingguy/docker-ubuntu2404-ansible:latest"
+    # Safe systemd-in-container recipe — see gluster2404a comment above.
+    command: ${MOLECULE_DOCKER_COMMAND:-/bin/sh -c 'mount -t cgroup2 cgroup /sys/fs/cgroup && exec /sbin/init'}
+    command_handling: correct
+    cgroupns_mode: private
+    privileged: true
+    pre_build_image: true
+    groups:
+      - glusterfs_cluster
+  - name: gluster2604
+    image: "geerlingguy/docker-ubuntu2604-ansible:latest"
+    # Safe systemd-in-container recipe — see gluster2404a comment above.
+    command: ${MOLECULE_DOCKER_COMMAND:-/bin/sh -c 'mount -t cgroup2 cgroup /sys/fs/cgroup && exec /sbin/init'}
+    command_handling: correct
+    cgroupns_mode: private
+    privileged: true
+    pre_build_image: true
+provisioner:
+  name: ansible
+  log: true
+  inventory:
+    host_vars:
+      gluster2404a:
+        role_under_test: ${MOLECULE_TEST_ROLE:-role_under_test}
+        glusterfs_expected_version: "11.1"
+      gluster2404b:
+        role_under_test: ${MOLECULE_TEST_ROLE:-role_under_test}
+        glusterfs_expected_version: "11.1"
+      gluster2604:
+        role_under_test: ${MOLECULE_TEST_ROLE:-role_under_test}
+        glusterfs_expected_version: "11.2"
+verifier:
+  name: ansible
+scenario:
+  name: docker

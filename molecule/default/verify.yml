@@ -1,0 +1,236 @@
+---
+# Verifies the gluster machinery end to end.
+#  - package + distro-tracked version per host (glusterfs_expected_version)
+#  - glusterd service running, mounts present as fuse.glusterfs
+#  - cluster hosts: 1 peer Connected, gv0 Started with 2 online bricks AND
+#    the GOLD replication proof - a unique payload written through the
+#    writer's fuse mount is read back through the OTHER node's mount and
+#    sha-compared against the control-side expected hash; then glusterd is
+#    restarted and the data + mount survive (service-restart proof)
+#  - single-node hosts: single-brick volume Started + local write/read
+#    round-trip (GOLD-light, documented level for the singles)
+
+- name: Verify sa-gluster-fs installation
+  hosts: all
+  gather_facts: true
+  become: true
+  vars:
+    # role defaults are NOT loaded in the verify play - mirror them here.
+    # gluster 11 ships glusterd.service on deb AND EL (not glusterfs-server)
+    verify_service: glusterd
+    verify_volume: gv0
+    verify_mount: /mnt/gv0
+    verify_brick_root: /srv/gluster/bricks
+    gluster_verify_writer: "{{ groups['glusterfs_cluster'] | sort | first }}"
+    gluster_verify_reader: "{{ groups['glusterfs_cluster'] | sort | last }}"
+    # control-side expected value: the payload AND its hash are defined here,
+    # the reader side must reproduce the hash from what the mount serves
+    gold_payload: "gluster-gold-roundtrip-2026-12-30"
+    gold_sha256: "{{ gold_payload | hash('sha256') }}"
+
+  tasks:
+    - name: Verify | Report host under verification
+      ansible.builtin.debug:
+        msg: >-
+          {{ inventory_hostname }} expected={{ glusterfs_expected_version }}
+          cluster={{ 'glusterfs_cluster' in group_names }}
+
+    - name: Verify | Collect installed package facts
+      ansible.builtin.package_facts:
+        manager: auto
+
+    - name: Verify | Assert glusterfs-server package present
+      ansible.builtin.assert:
+        that:
+          - "'glusterfs-server' in ansible_facts.packages"
+        fail_msg: "glusterfs-server is not installed"
+        success_msg: "glusterfs-server installed"
+
+    - name: Verify | Assert installed version matches the platform expectation
+      ansible.builtin.assert:
+        that:
+          - ansible_facts.packages['glusterfs-server'][0].version is match('^' ~ glusterfs_expected_version)
+        fail_msg: >-
+          installed {{ ansible_facts.packages['glusterfs-server'][0].version }}
+          does not match expected {{ glusterfs_expected_version }}
+        success_msg: >-
+          installed {{ ansible_facts.packages['glusterfs-server'][0].version }}
+          matches expected {{ glusterfs_expected_version }}
+
+    - name: Verify | Collect service facts
+      ansible.builtin.service_facts:
+
+    - name: Verify | Assert glusterd service running
+      ansible.builtin.assert:
+        that:
+          - ansible_facts.services[(verify_service ~ '.service')].state == 'running'
+        fail_msg: "{{ verify_service }} service is not running"
+        success_msg: "{{ verify_service }} service is running"
+
+    - name: Verify | Report gluster CLI version
+      ansible.builtin.command: gluster --version
+      changed_when: false
+      register: gluster_cli_version
+
+    - name: Verify | Assert fuse mount is up
+      ansible.builtin.command: "findmnt -n -o FSTYPE {{ verify_mount }}"
+      changed_when: false
+      register: gluster_findmnt
+      failed_when: gluster_findmnt.stdout is not search('fuse.glusterfs')
+
+    # --- cluster topology asserts (cluster hosts) ---
+    - name: Verify | Read peer status
+      ansible.builtin.command: gluster peer status
+      changed_when: false
+      register: gluster_peer_status
+
+    - name: Verify | Assert exactly one Connected peer on cluster hosts
+      ansible.builtin.assert:
+        that:
+          - gluster_peer_status.stdout | regex_findall('Connected') | length == 1
+          - gluster_peer_status.stdout is not search('Disconnected')
+        fail_msg: "peer mesh not healthy: {{ gluster_peer_status.stdout }}"
+        success_msg: "peer mesh healthy (1 Connected peer)"
+      when: "'glusterfs_cluster' in group_names"
+
+    - name: Verify | Assert no peers on single-node hosts
+      ansible.builtin.assert:
+        that:
+          - gluster_peer_status.stdout is search('Number of Peers: 0')
+        fail_msg: "unexpected peers on single node: {{ gluster_peer_status.stdout }}"
+        success_msg: "single-node host has no peers"
+      when: "'glusterfs_cluster' not in group_names"
+
+    - name: Verify | Read volume info
+      ansible.builtin.command: "gluster volume info {{ verify_volume }}"
+      changed_when: false
+      register: gluster_volume_info
+
+    - name: Verify | Assert volume started with the expected bricks
+      ansible.builtin.assert:
+        that:
+          - gluster_volume_info.stdout is search('Status: Started')
+          - gluster_volume_info.stdout | regex_findall(verify_brick_root ~ '/' ~ verify_volume) | length == (gluster_expected_bricks | int)
+        fail_msg: "volume not Started with {{ gluster_expected_bricks }} bricks: {{ gluster_volume_info.stdout }}"
+        success_msg: "volume {{ verify_volume }} Started with {{ gluster_expected_bricks }} brick(s)"
+      vars:
+        gluster_expected_bricks: "{{ 2 if 'glusterfs_cluster' in group_names else 1 }}"
+
+    - name: Verify | Assert both cluster bricks report Online
+      ansible.builtin.command: "gluster volume status {{ verify_volume }}"
+      changed_when: false
+      register: gluster_volume_status
+      # glusterd occasionally reports 'Another transaction is in progress'
+      # right after a recent volume start - transient, just retry
+      until: gluster_volume_status.rc == 0
+      retries: 6
+      delay: 5
+      when: "'glusterfs_cluster' in group_names"
+
+    - name: Verify | Assert online brick count on cluster hosts
+      # gluster 11 prints the Online flag as a bare Y/N column (the brick
+      # line itself may wrap), so count Brick rows + pid-bearing Y rows and
+      # fail on any N
+      ansible.builtin.assert:
+        that:
+          - gluster_volume_status.stdout | regex_findall('Brick ') | length == 2
+          - gluster_volume_status.stdout | regex_findall(' Y\\s+[0-9]+') | length >= 2
+          - "' N ' not in gluster_volume_status.stdout"
+        fail_msg: "expected 2 online bricks: {{ gluster_volume_status.stdout }}"
+        success_msg: "both cluster bricks Online"
+      when: "'glusterfs_cluster' in group_names"
+
+    # --- GOLD: write through the writer's mount, read back through the
+    # reader's mount (different node), sha-compare against control side ---
+    - name: Verify | GOLD write the replication payload on the cluster writer
+      ansible.builtin.copy:
+        content: "{{ gold_payload }}"
+        dest: "{{ verify_mount }}/gold.txt"
+        mode: "0644"
+      when: inventory_hostname == gluster_verify_writer
+
+    - name: Verify | GOLD read the payload back through the other node's mount
+      ansible.builtin.slurp:
+        src: "{{ verify_mount }}/gold.txt"
+      register: gluster_gold_readback
+      # null-safe: a failed slurp (mount still settling) has no .content -
+      # keep retrying instead of crashing the until expression
+      until: >-
+        gluster_gold_readback is succeeded
+        and ((gluster_gold_readback.content | default('') | b64decode | hash('sha256')) == gold_sha256)
+      retries: 12
+      delay: 5
+      when: inventory_hostname == gluster_verify_reader
+
+    - name: Verify | GOLD assert replicated payload matches the control-side hash
+      ansible.builtin.assert:
+        that:
+          - (gluster_gold_readback.content | b64decode | hash('sha256')) == gold_sha256
+        fail_msg: "replication did not deliver the payload: {{ gluster_gold_readback.content | b64decode }}"
+        success_msg: "replication proof: payload written on {{ gluster_verify_writer }} read back here via its own mount"
+      when: inventory_hostname == gluster_verify_reader
+
+    # --- service restart proof (cluster hosts) ---
+    - name: Verify | Restart glusterd across the cluster
+      ansible.builtin.service:
+        name: "{{ verify_service }}"
+        state: restarted
+      when: "'glusterfs_cluster' in group_names"
+
+    - name: Verify | Wait for glusterd to re-form peer connections
+      ansible.builtin.command: gluster peer status
+      changed_when: false
+      register: gluster_peer_recheck
+      until: gluster_peer_recheck.stdout | regex_findall('Connected') | length == 1
+      retries: 12
+      delay: 10
+      when: "'glusterfs_cluster' in group_names"
+
+    - name: Verify | GOLD re-read the payload after the glusterd restart
+      ansible.builtin.slurp:
+        src: "{{ verify_mount }}/gold.txt"
+      register: gluster_gold_after_restart
+      # null-safe while the mount re-settles after the restart
+      until: >-
+        gluster_gold_after_restart is succeeded
+        and ((gluster_gold_after_restart.content | default('') | b64decode | hash('sha256')) == gold_sha256)
+      retries: 20
+      delay: 5
+      when: inventory_hostname == gluster_verify_reader
+
+    - name: Verify | Assert payload survived the glusterd restart
+      ansible.builtin.assert:
+        that:
+          - (gluster_gold_after_restart.content | b64decode | hash('sha256')) == gold_sha256
+        fail_msg: "payload lost across the glusterd restart"
+        success_msg: "restart proof: mount + data intact after glusterd restart"
+      when: inventory_hostname == gluster_verify_reader
+
+    # --- singles: local write/read round-trip (GOLD-light) ---
+    - name: Verify | GOLD local write on single-node hosts
+      ansible.builtin.copy:
+        content: "{{ gold_payload }}-{{ inventory_hostname }}"
+        dest: "{{ verify_mount }}/gold-local.txt"
+        mode: "0644"
+      when: "'glusterfs_cluster' not in group_names"
+
+    - name: Verify | GOLD local read-back on single-node hosts
+      ansible.builtin.slurp:
+        src: "{{ verify_mount }}/gold-local.txt"
+      register: gluster_gold_local
+      when: "'glusterfs_cluster' not in group_names"
+
+    - name: Verify | GOLD assert local round-trip matches control-side hash
+      ansible.builtin.assert:
+        that:
+          - (gluster_gold_local.content | b64decode | hash('sha256')) == (gold_payload ~ '-' ~ inventory_hostname) | hash('sha256')
+        fail_msg: "local write/read round-trip failed"
+        success_msg: "local write/read round-trip ok"
+      when: "'glusterfs_cluster' not in group_names"
+
+    - name: Verify | Report installed gluster version
+      ansible.builtin.debug:
+        msg: >-
+          {{ inventory_hostname }}: glusterfs
+          {{ ansible_facts.packages['glusterfs-server'][0].version }}
+          (expected {{ glusterfs_expected_version }})
