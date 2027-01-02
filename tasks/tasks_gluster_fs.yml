@@ -1,22 +1,64 @@
 ---
-  - name: GlusterFS | Install dependencies
-    apt: pkg="{{item}}" state=present
-    become: yes
-    with_items:
-      - "software-properties-common"
-    tags:
-      - glusterFS
+# Upgraded legacy payload. The 2018 file installed software-properties-common,
+# optionally added ppa:gluster/glusterfs-<version> and apt-installed
+# glusterfs-server. Today ubuntu noble (11.1) and debian trixie (11.1) carry
+# gluster 11.x in the archive - newer than the old PPA - so the distro
+# archive is the default source; the PPA survives as an explicit opt-in.
+# EL dropped gluster from its own repos: the CentOS Storage SIG gluster-11
+# repo is wired directly (baseurl + SIG key, the sa-mysql-galera repo pattern).
 
-  - name: GlusterFS | optionally add PPA
-    apt_repository: repo='ppa:gluster/glusterfs-{{glusterfs_version|default('3.7')}}'
-    when: ansible_distribution_release != "xenial"
-    become:
-    tags:
-      - glusterFS
+- name: GlusterFS | Optionally add the gluster PPA (legacy path, opt-in)
+  ansible.builtin.apt_repository:
+    repo: "ppa:gluster/glusterfs-{{ glusterfs_release }}"
+    state: present
+  become: true
+  when:
+    - ansible_os_family == 'Debian'
+    - glusterfs_apt_ppa | bool
 
-  - name: GlusterFS | install gluster fs
-    apt: pkg="glusterfs-server" state="present"
-    notify: restart glusterfs-server
-    become: yes
-    tags:
-      - glusterFS
+- name: GlusterFS | Install glusterfs server and fuse client (Debian family)
+  ansible.builtin.apt:
+    name:
+      - glusterfs-server
+      - glusterfs-client
+    state: present
+  become: true
+  notify: Restart glusterfs-server
+  when: ansible_os_family == 'Debian'
+
+- name: GlusterFS | Wire the CentOS Storage SIG gluster repo (EL)
+  ansible.builtin.yum_repository:
+    name: "centos-storage-gluster{{ glusterfs_release }}"
+    description: "CentOS Storage SIG - Gluster {{ glusterfs_release }}"
+    baseurl: "https://mirror.stream.centos.org/SIGs/9/storage/x86_64/gluster-{{ glusterfs_release }}/"
+    gpgkey: "https://www.centos.org/keys/RPM-GPG-KEY-CentOS-SIG-Storage"
+    gpgcheck: true
+    enabled: true
+  become: true
+  when: ansible_os_family == 'RedHat'
+
+- name: GlusterFS | Ensure the CRB repo is enabled (python3-pyxattr source on EL9)
+  ansible.builtin.command: dnf -q config-manager --set-enabled crb
+  become: true
+  changed_when: false
+  # no-op when already enabled; the repo enable is proven by the install
+  # below (fresh CRB metadata is fetched automatically at depsolve time)
+  when: ansible_os_family == 'RedHat'
+
+- name: GlusterFS | Install glusterfs server and fuse client (EL)
+  ansible.builtin.dnf:
+    name:
+      - glusterfs-server
+      - glusterfs-fuse
+      - python3-pyxattr
+    state: present
+  become: true
+  notify: Restart glusterfs-server
+  when: ansible_os_family == 'RedHat'
+
+- name: GlusterFS | Ensure glusterd service started and enabled
+  ansible.builtin.service:
+    name: "{{ glusterfs_service_name }}"
+    state: "{{ glusterfs_service_state }}"
+    enabled: "{{ glusterfs_service_enabled }}"
+  become: true

@@ -1,0 +1,106 @@
+# libvirt (KVM/QEMU) acceptance matrix. GlusterFS packaging (verified live
+# 2026-12-30): ubuntu noble ships glusterfs-server 11.1 (universe), debian
+# trixie 11.1 (main), EL9 via the CentOS Storage SIG gluster-11 repo
+# (glusterfs-server 11.2-1.el9). Alpine ships NO glusterfs package at all
+# (pkgs.alpinelinux.org v3.19 index is empty for gluster*) - hence the
+# boilerplate alpine319 platform is a documented drop for this role.
+#
+# CLUSTER adjustment (sa-mysql-galera pattern): ubuntu2404-gl1 + gl2 form a
+# REAL 2-node replica-2 gluster cluster (this role's essence); debian13 and
+# rocky9 validate the single-node path (cluster of one: single-brick volume
+# + local fuse mount round-trip).
+#
+# 4 VMs - still run with RuntimeMaxSec=5400s (documented multi-VM bump).
+# Run: MOLECULE_TEST_ROLE=sa-gluster-fs poetry run molecule test -s default
+role_name_check: 1
+dependency:
+  name: galaxy
+driver:
+  name: vagrant
+  provider:
+    name: libvirt
+  provision: false
+  cachier: machine
+  parallel: false
+  default_box: 'cloud-image/ubuntu-24.04'
+platforms:
+  - name: ubuntu2404-gl1
+    box: cloud-image/ubuntu-24.04
+    memory: 2048
+    cpus: 2
+    interfaces:
+      - network_name: private_network
+        type: dhcp
+        auto_config: true
+    groups:
+      - glusterfs_cluster
+  - name: ubuntu2404-gl2
+    box: cloud-image/ubuntu-24.04
+    memory: 2048
+    cpus: 2
+    interfaces:
+      - network_name: private_network
+        type: dhcp
+        auto_config: true
+    groups:
+      - glusterfs_cluster
+  - name: debian13
+    box: debian/trixie64
+    memory: 2048
+    cpus: 2
+    interfaces:
+      - network_name: private_network
+        type: dhcp
+        auto_config: true
+  - name: rocky9
+    box: generic/rocky9
+    memory: 2048
+    cpus: 2
+    interfaces:
+      - network_name: private_network
+        type: dhcp
+        auto_config: true
+provisioner:
+  name: ansible
+  log: true
+  inventory:
+    host_vars:
+      ubuntu2404-gl1:
+        role_under_test: ${MOLECULE_TEST_ROLE:-role_under_test}
+        glusterfs_expected_version: "11.1"
+        # ansible injects its own ControlPersist=60s AFTER ssh_args from
+        # config, so a long verify play outlives the mux master and the
+        # next task multiplexes a stale socket (instant UNREACHABLE).
+        # host-var args are appended last on the ssh command line, so they
+        # win: keep masters alive for the whole scenario.
+        ansible_ssh_common_args: "-o ControlPersist=600s -o UserKnownHostsFile=/dev/null -o StrictHostKeyChecking=no"
+      ubuntu2404-gl2:
+        role_under_test: ${MOLECULE_TEST_ROLE:-role_under_test}
+        glusterfs_expected_version: "11.1"
+        ansible_ssh_common_args: "-o ControlPersist=600s -o UserKnownHostsFile=/dev/null -o StrictHostKeyChecking=no"
+      debian13:
+        role_under_test: ${MOLECULE_TEST_ROLE:-role_under_test}
+        glusterfs_expected_version: "11.1"
+        ansible_ssh_common_args: "-o ControlPersist=600s -o UserKnownHostsFile=/dev/null -o StrictHostKeyChecking=no"
+      rocky9:
+        role_under_test: ${MOLECULE_TEST_ROLE:-role_under_test}
+        glusterfs_expected_version: "11.2"
+        ansible_ssh_common_args: "-o ControlPersist=600s -o UserKnownHostsFile=/dev/null -o StrictHostKeyChecking=no"
+  config_options:
+    defaults:
+      allow_world_readable_tmpfiles: true
+      callback_whitelist: profile_roles,profile_tasks,timer
+      # https://github.com/ansible/ansible/issues/40208
+      # https://github.com/ansible-community/molecule/issues/249
+      # https://github.com/ansible-community/molecule/issues/2626
+      ansible_python_interpreter: /usr/bin/python3
+    ssh_connection:
+      # Pipelining avoids the -tt pty around every exec: child processes
+      # that probe stdin can block reading a pty stdin that ansible's
+      # sudo -S flow leaves buffered, wedging the task forever. With a
+      # pipe the same reads see EOF.
+      pipelining: true
+verifier:
+  name: ansible
+scenario:
+  name: default

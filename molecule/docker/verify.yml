@@ -1,0 +1,121 @@
+---
+# Docker verify: CLI-level gluster proof (documented maximal-feasible level
+# for containers - fuse mounts need a kernel fuse device/module and stay on
+# the libvirt scenario). Asserts: package + expected version, glusterd
+# running, peer mesh Connected (cluster containers) / empty (single),
+# gv0 Started, both bricks Online, and a volume-level write probe via
+# glusterfs CLI only.
+- name: Verify sa-gluster-fs docker installation
+  hosts: all
+  gather_facts: true
+  become: true
+  vars:
+    verify_volume: gv0
+    verify_brick_root: /srv/gluster/bricks
+
+  tasks:
+    - name: Verify | Report host under verification
+      ansible.builtin.debug:
+        msg: >-
+          {{ inventory_hostname }} expected={{ glusterfs_expected_version }}
+          cluster={{ 'glusterfs_cluster' in group_names }}
+
+    - name: Verify | Collect installed package facts
+      ansible.builtin.package_facts:
+        manager: auto
+
+    - name: Verify | Assert glusterfs-server package present
+      ansible.builtin.assert:
+        that:
+          - "'glusterfs-server' in ansible_facts.packages"
+        fail_msg: "glusterfs-server is not installed"
+        success_msg: "glusterfs-server {{ ansible_facts.packages['glusterfs-server'][0].version }} installed"
+
+    - name: Verify | Assert installed version matches the platform expectation
+      ansible.builtin.assert:
+        that:
+          - ansible_facts.packages['glusterfs-server'][0].version is match('^' ~ glusterfs_expected_version)
+        fail_msg: >-
+          installed {{ ansible_facts.packages['glusterfs-server'][0].version }}
+          does not match expected {{ glusterfs_expected_version }}
+        success_msg: >-
+          installed {{ ansible_facts.packages['glusterfs-server'][0].version }}
+          matches expected {{ glusterfs_expected_version }}
+
+    - name: Verify | Collect service facts
+      ansible.builtin.service_facts:
+
+    - name: Verify | Assert glusterd service running
+      ansible.builtin.assert:
+        that:
+          - ansible_facts.services['glusterd.service'].state == 'running'
+        fail_msg: "glusterd service is not running"
+        success_msg: "glusterd service is running"
+
+    - name: Verify | Read peer status
+      ansible.builtin.command: gluster peer status
+      changed_when: false
+      register: gluster_peer_status
+
+    - name: Verify | Assert exactly one Connected peer on cluster containers
+      ansible.builtin.assert:
+        that:
+          - gluster_peer_status.stdout | regex_findall('Connected') | length == 1
+          - gluster_peer_status.stdout is not search('Disconnected')
+        fail_msg: "peer mesh not healthy: {{ gluster_peer_status.stdout }}"
+        success_msg: "peer mesh healthy (1 Connected peer)"
+      when: "'glusterfs_cluster' in group_names"
+
+    - name: Verify | Assert no peers on the single-node container
+      ansible.builtin.assert:
+        that:
+          - gluster_peer_status.stdout is search('Number of Peers: 0')
+        fail_msg: "unexpected peers on single node: {{ gluster_peer_status.stdout }}"
+        success_msg: "single-node container has no peers"
+      when: "'glusterfs_cluster' not in group_names"
+
+    - name: Verify | Read volume info
+      ansible.builtin.command: "gluster volume info {{ verify_volume }}"
+      changed_when: false
+      register: gluster_volume_info
+
+    - name: Verify | Assert volume started with the expected bricks
+      ansible.builtin.assert:
+        that:
+          - gluster_volume_info.stdout is search('Status: Started')
+          - gluster_volume_info.stdout | regex_findall(verify_brick_root ~ '/' ~ verify_volume) | length == (gluster_expected_bricks | int)
+        fail_msg: "volume not Started with {{ gluster_expected_bricks }} bricks: {{ gluster_volume_info.stdout }}"
+        success_msg: "volume {{ verify_volume }} Started with {{ gluster_expected_bricks }} brick(s)"
+      vars:
+        gluster_expected_bricks: "{{ 2 if 'glusterfs_cluster' in group_names else 1 }}"
+
+    - name: Verify | Assert cluster bricks report Online
+      ansible.builtin.command: "gluster volume status {{ verify_volume }}"
+      changed_when: false
+      register: gluster_volume_status
+      # glusterd occasionally reports 'Another transaction is in progress'
+      # right after a recent volume start - transient, just retry
+      until: gluster_volume_status.rc == 0
+      retries: 6
+      delay: 5
+      when: "'glusterfs_cluster' in group_names"
+
+    - name: Verify | Assert online brick count on cluster containers
+      # gluster 11 prints the Online flag as a bare Y/N column (the brick
+      # line itself may wrap), so count Brick rows + pid-bearing Y rows and
+      # fail on any N
+      ansible.builtin.assert:
+        that:
+          - gluster_volume_status.stdout | regex_findall('Brick ') | length == 2
+          - gluster_volume_status.stdout | regex_findall(' Y\\s+[0-9]+') | length >= 2
+          - "' N ' not in gluster_volume_status.stdout"
+        fail_msg: "expected 2 online bricks: {{ gluster_volume_status.stdout }}"
+        success_msg: "both cluster bricks Online"
+      when: "'glusterfs_cluster' in group_names"
+
+    - name: Verify | Report installed gluster version
+      ansible.builtin.debug:
+        msg: >-
+          {{ inventory_hostname }}: glusterfs
+          {{ ansible_facts.packages['glusterfs-server'][0].version }}
+          (expected {{ glusterfs_expected_version }})

@@ -1,0 +1,96 @@
+---
+# Cluster formation - the classic gluster flow, ported with modern
+# idempotence: peer probe (re-probing an existing peer is a no-op success),
+# brick directories on every member, then volume create/start guarded by
+# volume info. Cluster-wide actions run ONCE, delegated to the first
+# cluster node (the sa-mysql-galera run_once pattern). A single-node
+# deployment (one entry in glusterfs_cluster_nodes) flows through the same
+# tasks: the probe loop is empty and the run_once target is the node itself.
+
+- name: GlusterFS | Probe peer cluster members
+  ansible.builtin.command: "gluster peer probe {{ item }}"
+  become: true
+  loop: "{{ glusterfs_cluster_nodes | reject('equalto', glusterfs_node_address) | list }}"
+  register: gluster_peer_probes
+  # glusterd on the peer may still be starting during a parallel converge;
+  # within a looped until, the register holds the CURRENT attempt's result
+  until: gluster_peer_probes.rc == 0
+  retries: "{{ glusterfs_probe_retries }}"
+  delay: "{{ glusterfs_probe_delay }}"
+  # re-probing prints "... already part of cluster" - not a change
+  changed_when: "'already' not in gluster_peer_probes.stdout"
+
+- name: GlusterFS | Wait for peer connections to establish
+  ansible.builtin.command: gluster peer status
+  become: true
+  register: gluster_peer_status
+  until: >-
+    gluster_peer_status.stdout | regex_findall('Connected') | length
+    >= (glusterfs_cluster_nodes | length - 1)
+  retries: "{{ glusterfs_probe_retries }}"
+  delay: "{{ glusterfs_probe_delay }}"
+  changed_when: false
+  when: glusterfs_cluster_nodes | length > 1
+
+- name: GlusterFS | Create brick directories on this node
+  ansible.builtin.file:
+    path: "{{ glusterfs_brick_root }}/{{ item.name }}"
+    state: directory
+    mode: "0755"
+    owner: root
+    group: root
+  become: true
+  loop: "{{ glusterfs_volumes }}"
+
+# Volumes are cluster-wide state, but a run_once here would pick ONE host
+# from the whole play - possibly a single-node host with a different volume
+# list. Instead every member converges to "volume exists + started" locally:
+# concurrent create attempts race in glusterd, the loser gets
+# "already exist"/"already started" and both are tolerated below.
+- name: GlusterFS | Ensure volumes exist
+  ansible.builtin.shell: |
+    if gluster volume info {{ item.name }} >/dev/null 2>&1; then
+      echo "exists"
+    else
+      gluster volume create {{ item.name }} \
+        {{ 'replica ' ~ (item.replica | default(2)) ~ ' ' if (item.replica | default(2)) | int > 1 else '' }} \
+        {{ glusterfs_cluster_nodes | map('regex_replace', '$', ':' ~ glusterfs_brick_root ~ '/' ~ item.name) | join(' ') }} \
+        force
+    fi
+  become: true
+  loop: "{{ glusterfs_volumes }}"
+  register: gluster_volume_ensure
+  # concurrent creators race in glusterd: the loser sees either
+  # "Another transaction is in progress" (transient - a retry lands on the
+  # info-check branch) or "already exist" (fine, someone else created it)
+  until: gluster_volume_ensure.rc == 0 or 'already exist' in gluster_volume_ensure.stderr
+  retries: 6
+  delay: 5
+  changed_when: >-
+    gluster_volume_ensure.rc == 0
+    and 'exists' not in gluster_volume_ensure.stdout
+  failed_when: >-
+    gluster_volume_ensure.rc != 0
+    and 'already exist' not in gluster_volume_ensure.stderr
+
+- name: GlusterFS | Ensure volumes started
+  # dash-safe: no pipe (pipefail is not portable to /bin/sh=dash on ubuntu)
+  ansible.builtin.shell: |
+    status=$(gluster volume info {{ item.name }} 2>/dev/null)
+    case "$status" in
+      *"Status: Started"*) echo "started" ;;
+      *) gluster volume start {{ item.name }} ;;
+    esac
+  become: true
+  loop: "{{ glusterfs_volumes }}"
+  register: gluster_volume_start
+  # a concurrent start from another member may have flipped it already
+  until: gluster_volume_start.rc == 0 or 'already started' in gluster_volume_start.stderr
+  retries: 6
+  delay: 5
+  changed_when: >-
+    gluster_volume_start.rc == 0
+    and 'started' not in gluster_volume_start.stdout
+  failed_when: >-
+    gluster_volume_start.rc != 0
+    and 'already started' not in gluster_volume_start.stderr

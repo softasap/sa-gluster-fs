@@ -1,0 +1,33 @@
+---
+# Fuse mount wiring: fstab entry + live mount via the ansible.posix.mount
+# module. The first mount on an unhealthy volume can wedge the mount syscall
+# forever, so the task is bounded with async/poll per the boilerplate rule.
+# This file is skipped under the docker_test convention (no fuse in
+# containers - the mount proof lives on the libvirt platforms).
+
+- name: GlusterFS | Pick the mount server (first other cluster node, else loopback)
+  ansible.builtin.set_fact:
+    glusterfs_mount_server: >-
+      {{ glusterfs_cluster_nodes | reject('equalto', glusterfs_node_address) | list
+         | first | default('127.0.0.1') }}
+
+- name: GlusterFS | Create mountpoint directories
+  ansible.builtin.file:
+    path: "{{ item.path }}"
+    state: directory
+    mode: "0755"
+  become: true
+  loop: "{{ glusterfs_mounts }}"
+
+- name: GlusterFS | Wire volume mounts (fstab + mounted)
+  ansible.posix.mount:
+    path: "{{ item.path }}"
+    src: "{{ (item.server | default(glusterfs_mount_server)) ~ ':/' ~ item.volume }}"
+    fstype: glusterfs
+    opts: "{{ item.opts | default('defaults,_netdev') }}"
+    state: mounted
+  become: true
+  loop: "{{ glusterfs_mounts }}"
+  async: "{{ glusterfs_mount_async_timeout }}"
+  poll: "{{ glusterfs_mount_async_poll }}"
+  register: gluster_mount_results
