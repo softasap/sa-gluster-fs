@@ -1,6 +1,6 @@
 # sa-gluster-fs
 
-[![CI](https://github.com/softasap/sa-gluster-fs/actions/workflows/ci.yml/badge.svg?branch=master)](https://github.com/softasap/sa-gluster-fs/actions/workflows/ci.yml)
+[![Build Status](https://github.com/softasap/sa-gluster-fs/workflows/CI/badge.svg?event=push)](https://github.com/softasap/sa-gluster-fs/actions?query=workflow%3ACI)
 
 Installs basic gluster fs server package.
 
