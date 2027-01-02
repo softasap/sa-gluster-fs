@@ -1,0 +1,5 @@
+---
+# ansible.posix provides the mount module used by the role (gluster mounts).
+collections:
+  - name: ansible.posix
+    version: ">=1.5.0"

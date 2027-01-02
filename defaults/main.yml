@@ -1,2 +1,58 @@
 ---
 # defaults file for sa-gluster-fs
+
+role_dir: "{{ role_path }}"
+
+# Gluster release line selector. Distro-tracked installs (ubuntu, debian)
+# ignore it; it picks the EL Storage SIG repo (gluster-<release>) and, when
+# opted in, the legacy ubuntu PPA suffix (ppa:gluster/glusterfs-<release>).
+# Replaces the legacy glusterfs_version default of 3.7 (2018 era - the
+# distro archives now carry gluster 11.x, newer than the old PPA).
+glusterfs_release: "11"
+
+# Legacy opt-in: add ppa:gluster/glusterfs-<glusterfs_release> on ubuntu
+# before installing. Default false - distro archive is the source of truth.
+glusterfs_apt_ppa: false
+
+glusterfs_service_state: started
+glusterfs_service_enabled: true
+
+# gluster 11 packaging ships glusterd.service on BOTH deb (verified: the
+# noble/trixie glusterfs-server packages carry glusterd.service, not
+# glusterfs-server.service) and EL
+glusterfs_service_name: glusterd
+
+# --- cluster formation (opt-in; empty list = legacy install-only behavior) ---
+# Addresses (IP or resolvable name) of EVERY member of the gluster cluster,
+# INCLUDING this node. Single-node deployments pass exactly one entry (own
+# address) to still get a single-brick volume. On dual-homed vagrant boxes
+# sorted-first IPv4 is the proven deterministic pick (ansible_default_ipv4
+# flaps between equal-metric default routes).
+glusterfs_cluster_nodes: []
+glusterfs_node_address: "{{ ansible_all_ipv4_addresses | sort | first }}"
+
+# brick directories are created per volume under this root on every cluster
+# node. Bricks on the root filesystem need `force` on volume create (applied
+# automatically - pass dedicated disks by overriding brick paths per volume
+# if you have them).
+glusterfs_brick_root: /srv/gluster/bricks
+
+# volumes to create + start. Each item: {name: gv0, replica: 2}.
+# One brick per cluster node per volume at <glusterfs_brick_root>/<name>.
+# Cluster-wide, so create/start run ONCE, delegated to the first cluster node.
+glusterfs_volumes: []
+
+# mounts to wire into fstab and mount. Each item:
+#   {path: /mnt/gv0, volume: gv0, opts: defaults,_netdev, server: <optional>}
+# server defaults to the first OTHER cluster node (clients mount through a
+# peer, not localhost); single-node deployments mount through loopback.
+glusterfs_mounts: []
+
+# peer probe / peer-connect settle wait
+glusterfs_probe_retries: 12
+glusterfs_probe_delay: 10
+
+# first fuse mount on an unhealthy volume can wedge forever - bounded at
+# task level per the boilerplate Phase 1 rule
+glusterfs_mount_async_timeout: 180
+glusterfs_mount_async_poll: 15

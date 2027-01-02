@@ -1,0 +1,58 @@
+---
+# RULE: no play-level become (see default scenario converge).
+# Containers run systemd as PID 1 (safe cgroup-v2 wrapper): glusterd runs
+# fully, so peer/volume CLI ops exercise the same code path as real hosts.
+# Mounts are skipped by the role under docker_test (no fuse in containers).
+- name: Converge
+  hosts: all
+
+  vars:
+    ansible_python_interpreter: auto
+
+  pre_tasks:
+    - name: Display role under test and cluster membership
+      ansible.builtin.debug:
+        msg: >-
+          role_under_test={{ role_under_test }}
+          cluster={{ 'glusterfs_cluster' in group_names }}
+
+    # geerlingguy images ship with empty/stale apt lists — refresh before the
+    # role installs packages. cache_valid_time keeps idempotence green;
+    # retries ride out unattended-upgrades holding the dpkg lock.
+    - name: Refresh apt package lists
+      ansible.builtin.apt:
+        update_cache: true
+        cache_valid_time: 86400
+      become: true
+      retries: 5
+      delay: 30
+      register: apt_refresh
+      until: apt_refresh is not failed
+      when: ansible_pkg_mgr == 'apt'
+
+    # cluster member addresses from the live container facts (docker bridge
+    # IPs are routable between containers on the molecule network)
+    - name: Resolve gluster cluster member addresses
+      ansible.builtin.set_fact:
+        glusterfs_cluster_nodes: >-
+          {{ groups['glusterfs_cluster']
+             | map('extract', hostvars, 'ansible_all_ipv4_addresses')
+             | map('sort') | map('first') | list }}
+      when: "'glusterfs_cluster' in group_names"
+
+    - name: Pin the single-node gluster address
+      ansible.builtin.set_fact:
+        glusterfs_cluster_nodes:
+          - "{{ ansible_all_ipv4_addresses | sort | first }}"
+      when: "'glusterfs_cluster' not in group_names"
+
+  tasks:
+    - name: Apply role under test
+      ansible.builtin.include_role:
+        name: "{{ role_under_test }}"
+      vars:
+        # legacy docker-test convention: role skips fuse mounts in containers
+        docker_test: true
+        glusterfs_volumes:
+          - name: gv0
+            replica: "{{ 2 if 'glusterfs_cluster' in group_names else 1 }}"
